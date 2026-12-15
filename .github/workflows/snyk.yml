@@ -1,0 +1,104 @@
+# .github/workflows/snyk.yml
+# Runs Snyk on pushes to main, on pull requests that change dependencies, and on demand.
+#   snyk test    -> security gate (blocking or report-only, per repo)
+#   snyk monitor -> dependency snapshot in the Snyk UI, labelled with its owning team
+#
+# Settings > Secrets and variables > Actions:
+#   Secret    SNYK_TOKEN       Snyk API token (ideally a service account token)
+#   Variable  SNYK_ORG         Snyk organization slug for the owning team
+#   Variable  SNYK_TEAM        Owning team name, used as a project tag
+#   Variable  SNYK_ENFORCE     'true' = block on failures; anything else = report-only
+#   Variable  SNYK_CRITICALITY critical | high | medium | low (defaults to medium)
+
+name: Snyk security scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - 'package.json'
+      - 'package-lock.json'
+      - '.snyk'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to the same PR cancels the older, now-irrelevant run
+concurrency:
+  group: snyk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  snyk:
+    name: Snyk test and monitor
+    runs-on: ubuntu-latest
+
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Install Snyk CLI
+        run: npm install -g snyk
+
+      - name: Run snyk test (security gate)
+        env:
+          ENFORCE: ${{ vars.SNYK_ENFORCE }}
+        run: |
+          # Normalise the setting: trim spaces, lowercase
+          ENFORCE="$(echo "${ENFORCE}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          if [ "${ENFORCE}" = "true" ]; then
+            echo "Gate mode: ENFORCED (build fails on fixable high/critical issues)"
+          else
+            echo "Gate mode: REPORT-ONLY (SNYK_ENFORCE='${ENFORCE}')"
+          fi
+
+          set +e
+          snyk test \
+            --org=${{ vars.SNYK_ORG }} \
+            --severity-threshold=high \
+            --fail-on=upgradable
+          rc=$?
+          set -e
+
+          # 0 = no blocking issues, 1 = issues found, 2+ = Snyk could not run the scan
+          if [ "$rc" -eq 0 ]; then
+            echo "No blocking issues found."
+            exit 0
+          elif [ "$rc" -eq 1 ]; then
+            if [ "${ENFORCE}" = "true" ]; then
+              echo "::error title=Snyk gate::Fixable high/critical vulnerabilities found. Build blocked."
+              exit 1
+            fi
+            echo "::warning title=Snyk gate::Vulnerabilities found (report-only). Set SNYK_ENFORCE=true to block."
+            exit 0
+          else
+            echo "::error title=Snyk error::Snyk could not complete the scan (exit code $rc)."
+            exit "$rc"
+          fi
+
+      - name: Run snyk monitor (snapshot to Snyk UI)
+        if: always() && github.event_name != 'pull_request'
+        env:
+          TEAM: ${{ vars.SNYK_TEAM }}
+          CRITICALITY: ${{ vars.SNYK_CRITICALITY || 'medium' }}
+        # ${VAR,,} lowercases the value: Snyk only accepts lowercase criticality,
+        # and lowercase team tags stop "IBanking" and "ibanking" becoming two teams
+        run: >
+          snyk monitor
+          --org=${{ vars.SNYK_ORG }}
+          --project-name=${{ github.repository }}
+          --target-reference=${{ github.ref_name }}
+          --project-tags="team=${TEAM,,},repo=${{ github.event.repository.name }}"
+          --project-business-criticality="${CRITICALITY,,}"
+          --project-environment=backend
+          --project-lifecycle=production
